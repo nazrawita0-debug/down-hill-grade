@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Downhill: route slope, safe speed and brake planner</title>
+<link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#e9eef0;--ink:#14262e;--card:#fff;--line:#c5d1d6;--go:#0b6b50;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10191d;--ink:#e6eef0;--card:#18262c;--line:#31444c;--go:#3fbf95;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Overpass,system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:16px}h1{font-weight:900;font-size:2rem;line-height:1.1;margin:8px 0}h2{font-size:1.15rem;margin:24px 0 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+label{display:block;font-weight:600;font-size:.9rem}
+input,select,button{font:inherit;width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+button{background:var(--go);color:var(--bg);font-weight:900;border:0;margin-top:12px;cursor:pointer}
+#view{height:360px;background:var(--card);border-radius:10px;touch-action:none;overflow:hidden;margin-top:8px}
+#here{display:flex;gap:16px;align-items:center}
+#sign{flex:none;width:96px;height:96px;border-radius:50%;border:11px solid #c8102e;background:#fff;color:#111;display:grid;place-items:center;font-size:2rem;font-weight:900}
+input[type=range]{padding:0}.note{font-size:.85rem;opacity:.8}
+
+header{background:#17232b;color:#fff;padding:36px 16px 64px;position:relative}
+header div{max-width:828px;margin:auto}
+header h1{font-size:clamp(2rem,7vw,3.4rem);margin:0 0 8px;max-width:14ch}
+header p{margin:0;color:#c9d6dc;max-width:46ch}
+header:after{content:"";position:absolute;left:0;right:0;bottom:18px;height:7px;background:repeating-linear-gradient(90deg,#ffc800 0 40px,transparent 40px 68px)}
+.panel{background:var(--card);border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 6px 24px #0b1a2222}
+.form{margin-top:-4px}.panel h2{margin-top:0}
+#drive{margin:10px 0 0}
+#view{background:linear-gradient(#bfe0f2,#eef6f1);height:360px}
+#go{background:#ffc800;color:#17232b;font-size:1.1rem;padding:12px}
+#go:disabled{opacity:.6;cursor:wait}
+input,select{background:var(--bg);margin-top:4px}
+:focus-visible{outline:3px solid #ffc800;outline-offset:2px}
+#sign{box-shadow:0 4px 12px #0004}
+input[type=range]{accent-color:#c8102e;margin-bottom:14px}
+label{font-size:1.15rem}
+input,select{font-size:1.1rem;padding:11px}
+#go,#drive{font-size:1.2rem}
+main{font-size:1.1rem}
+.note{font-size:1rem}
+</style>
+</head>
+<body>
+<header><div><h1>Know the slope before you roll down it</h1><p>Enter a trip to see its hills in 3D, a suggested safe speed at each point, and when your brake pads may need changing.</p></div></header>
+<main>
+<div class="panel form">
+<div class="grid">
+<label>Start<input id="from" value="Entoto, Addis Ababa"></label>
+<label>Destination<input id="to" value="Kality, Addis Ababa"></label>
+<label>Or use a GPS track (.gpx)<input id="gpx" type="file" accept=".gpx"></label>
+<label>Type of car<select id="car"></select></label>
+<label>Road condition<select id="mu"><option value="0.7">Dry asphalt</option><option value="0.4">Wet</option><option value="0.3">Gravel or muddy</option></select></label>
+<label>Speed limit on flat road (km/h)<input id="limit" type="number" value="50" min="10"></label>
+<label>Km since last pad change<input id="used" type="number" value="10000" min="0"></label>
+<label>Round trips on this route per week<input id="trips" type="number" value="5" min="0"></label>
+<label>Other km per week<input id="other" type="number" value="50" min="0"></label>
+</div>
+<button id="go">Check this route</button>
+<p id="msg" role="status"></p>
+</div>
+<section id="out" hidden>
+<div class="panel"><h2>Slope in 3D</h2>
+<p class="note">Drag to rotate. Height is exaggerated 3×. Green is gentle, orange is steep downhill (over 5%), red is very steep (over 9%), blue is uphill (over 5%).</p>
+<div id="view"></div>
+<button id="drive">Drive the route</button>
+</div><div class="panel"><h2>Safe speed at a point</h2>
+<input id="pos" type="range" min="0" value="0" aria-label="Position along route">
+<div id="here"><div id="sign"></div><div id="info"></div></div>
+</div><div class="panel"><h2>Brake pads</h2>
+<p id="brake"></p>
+<p class="note">Change pads at once if they are thinner than about 3 mm, or if you hear grinding, feel a soft pedal or notice longer stopping distances.</p>
+</div></section>
+<p class="note">These are estimates for study and planning. Elevation data is coarse, and sharp curves, traffic, load and brake condition are not included. Obey road signs and have a mechanic inspect your brakes.</p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+// mass kg, typical pad life km, braking deceleration m/s², long-descent cap km/h
+const CARS={"Small car":[1200,50000,7,45],"SUV or pickup":[2200,40000,6.5,40],"Minibus":[3000,30000,5.5,35],"Truck or bus":[12000,60000,4.5,25]};
+for(const k in CARS)$("car").add(new Option(k));
+let R=null,scene,cam,ren,group,marker,pts3,rot=.6,tilt=.6;
+
+async function getJSON(u){const r=await fetch(u);if(!r.ok)throw Error("A map service is busy. Wait a minute and try again.");return r.json()}
+async function find(q){const d=await getJSON("https://nominatim.openstreetmap.org/search?format=json&limit=1&q="+encodeURIComponent(q));if(!d[0])throw Error("Could not find “"+q+"”. Try adding the city name.");return [+d[0].lon,+d[0].lat]}
+function dist(a,b){const k=Math.PI/180,x=(b[0]-a[0])*k*Math.cos((a[1]+b[1])/2*k),y=(b[1]-a[1])*k;return Math.hypot(x,y)*6371000}
+function resample(c,n){const s=[0];for(let i=1;i<c.length;i++)s.push(s[i-1]+dist(c[i-1],c[i]));
+const L=s[s.length-1],out=[];let j=1;
+for(let i=0;i<n;i++){const d=L*i/(n-1);while(j<c.length-1&&s[j]<d)j++;const t=(d-s[j-1])/(s[j]-s[j-1]||1);
+out.push(c[j-1].map((v,k)=>v+(c[j][k]-v)*t))}return{p:out,L}}
+
+let py;
+async function runPython(text){
+ if(!py){$("msg").textContent="Starting Python (first time takes a while)…";
+  await new Promise((ok,no)=>{const s=document.createElement("script");s.src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js";s.onload=ok;s.onerror=()=>no(Error("Python could not load. Check your internet."));document.head.appendChild(s)});
+  const p=await loadPyodide(),r=await fetch("safe_speed.py");if(!r.ok)throw Error("safe_speed.py is missing from the site.");
+  p.runPython(await r.text()+"\nimport json");py=p}
+ py.globals.set("args",JSON.stringify([text,$("car").value,+$("mu").value,+$("limit").value||50]));
+ return JSON.parse(py.runPython("json.dumps(analyze(*json.loads(args)))"))}
+
+async function load(){
+ const f=$("gpx").files[0];let c;
+ if(f){const text=await f.text();R=await runPython(text);R.text=text;return}
+ {const a=await find($("from").value);await new Promise(r=>setTimeout(r,1100));const b=await find($("to").value);
+  const d=await getJSON(`https://router.project-osrm.org/route/v1/driving/${a};${b}?overview=full&geometries=geojson`);
+  if(!d.routes?.[0])throw Error("No driving route found between those places.");c=d.routes[0].geometry.coordinates}
+ let {p,L}=resample(c,100);
+ if(L<100)throw Error("The route is too short. Choose places further apart.");
+ let h=p.map(q=>q[2]);
+ {const d=await getJSON(`https://api.open-meteo.com/v1/elevation?latitude=${p.map(q=>q[1].toFixed(5))}&longitude=${p.map(q=>q[0].toFixed(5))}`);h=d.elevation}
+ // 5-point moving average to reduce elevation noise
+ h=h.map((_,i)=>{const s=h.slice(Math.max(0,i-2),i+3);return s.reduce((a,b)=>a+b)/s.length});
+ const ds=L/99,g=h.map((_,i)=>{const a=Math.max(0,i-1),b=Math.min(99,i+1);return (h[b]-h[a])/((b-a)*ds)});
+ R={p,h,g,L,ds};
+}
+
+// limit for this slope: the steeper the descent, the lower the share of the flat-road limit
+function zone(g){const f=g<-.12?.4:g<-.09?.5:g<-.05?.7:g<-.02?.85:1;return Math.max(10,Math.floor((+$("limit").value||50)*f/5)*5)}
+function safe(g){const [,,dec,cap]=CARS[$("car").value],mu=+$("mu").value;
+ const a=Math.max(.5,Math.min(dec,mu*9.81)+9.81*g),t=1.5,S=60; // stop within 60 m, 1.5 s reaction
+ let v=a*(-t+Math.sqrt(t*t+2*S/a))*3.6;
+ if(g<-.06)v=Math.min(v,cap);
+ return Math.max(5,Math.floor(Math.min(v,zone(g))/5)*5)}
+
+// wear multiplier compared with mostly flat driving; engine braking assumed to do half the downhill work
+function wear(dir){let e=0;for(let i=1;i<100;i++){const drop=(R.h[i-1]-R.h[i])*dir;e+=Math.max(0,9.81*drop-.2*R.ds)*.5}
+ return 1+e/(R.L/1000)/150}
+
+function brakes(){const life=CARS[$("car").value][1],used=+$("used").value||0,km=R.L/1000,n=+$("trips").value||0,o=+$("other").value||0;
+ const actual=n*km*2+o,worn=n*km*(wear(1)+wear(-1))+o,f=actual?worn/actual:1;
+ const left=Math.max(0,life-used*f),weeks=worn?left/worn:0;
+ const date=new Date(Date.now()+weeks*6048e5).toLocaleDateString(undefined,{month:"long",year:"numeric"});
+ $("brake").textContent=left===0?"Your pads may already be due. Have them inspected now.":
+ `Inspect and likely change pads in about ${Math.round(left/f/100)*100} km`+(actual?(weeks>260?", more than 5 years away.":`, around ${date}.`):".")+` This route wears pads about ${f.toFixed(1)}× as fast as flat driving (assumes your past km were similar).`}
+
+const color=g=>g<-.09?0xd7263d:g<-.05?0xf28c28:g>.05?0x2f7fd1:0x2a9d68;
+function draw(){const v=$("view");
+ if(!ren){ren=new THREE.WebGLRenderer({antialias:true,alpha:true});ren.setPixelRatio(Math.min(devicePixelRatio,2));v.appendChild(ren.domElement);
+  scene=new THREE.Scene();cam=new THREE.PerspectiveCamera(45,1,.1,100);
+  scene.add(new THREE.HemisphereLight(0xffffff,0x56704a,.85));const sun=new THREE.DirectionalLight(0xfff0d0,.6);sun.position.set(5,9,4);scene.add(sun);
+  let last;v.onpointerdown=e=>{last=[e.clientX,e.clientY];v.setPointerCapture(e.pointerId)};v.onpointerup=v.onpointercancel=()=>last=null;
+  v.onpointermove=e=>{if(!last)return;rot+=(e.clientX-last[0])*.01;tilt=Math.min(1.4,Math.max(.1,tilt+(e.clientY-last[1])*.01));last=[e.clientX,e.clientY];render()};}
+ if(group)scene.remove(group);group=new THREE.Group();scene.add(group);
+ const lat=R.p[0][1]*Math.PI/180,x=R.p.map(q=>q[0]*111320*Math.cos(lat)),z=R.p.map(q=>-q[1]*110540);
+ const mid=a=>(Math.max(...a)+Math.min(...a))/2,span=a=>Math.max(...a)-Math.min(...a);
+ const k=10/Math.max(span(x),span(z),1),low=Math.min(...R.h),cx=mid(x),cz=mid(z),top=span(R.h)*k*3,base=-top/2;
+ pts3=R.h.map((h,i)=>new THREE.Vector3((x[i]-cx)*k,(h-low)*k*3+.3+base,(z[i]-cz)*k));
+ const side=pts3.map((_,i)=>{const d=pts3[Math.min(99,i+1)].clone().sub(pts3[Math.max(0,i-1)]);return new THREE.Vector3(-d.z,0,d.x).normalize()});
+ const at=(i,w,y)=>pts3[i].clone().addScaledVector(side[i],w).setY(y===undefined?pts3[i].y:y);
+ const quad=(a,b,c,d,col)=>{const geo=new THREE.BufferGeometry().setFromPoints([a,b,c,c,b,d]);geo.computeVertexNormals();
+  group.add(new THREE.Mesh(geo,new THREE.MeshLambertMaterial({color:col,side:THREE.DoubleSide})))};
+ const up=(p,d)=>p.setY(p.y+d);
+ for(let i=1;i<100;i++){const a=i-1,col=color((R.g[a]+R.g[i])/2);
+  quad(at(a,-.18),at(a,.18),at(i,-.18),at(i,.18),0x343b42);
+  for(const s of[-1,1]){
+   quad(up(at(a,s*.18),.01),up(at(a,s*.25),.01),up(at(i,s*.18),.01),up(at(i,s*.25),.01),col);
+   quad(at(a,s*.25),at(a,s*.7,base),at(i,s*.25),at(i,s*.7,base),i%2?0x8a9a5b:0x829355);}
+  if(i%2)quad(up(at(a,-.015),.02),up(at(a,.015),.02),up(at(i,-.015),.02),up(at(i,.015),.02),0xffc800);}
+ const ground=new THREE.Mesh(new THREE.CircleGeometry(8.5,64),new THREE.MeshLambertMaterial({color:0xb9cd93}));
+ ground.rotation.x=-Math.PI/2;ground.position.y=base-.01;group.add(ground);
+ const leaf=new THREE.ConeGeometry(.14,.45,7),green=new THREE.MeshLambertMaterial({color:0x2f6b3f});
+ for(let i=3;i<100;i+=3){const t=new THREE.Mesh(leaf,green);t.position.copy(at(i,(i%2?1:-1)*(.9+(i%5)*.15),base+.22));group.add(t)}
+ for(const [i,c] of[[0,0x1d70d6],[99,0xc8102e]]){const pin=new THREE.Mesh(new THREE.ConeGeometry(.18,.6,16),new THREE.MeshLambertMaterial({color:c}));
+  pin.rotation.x=Math.PI;pin.position.copy(pts3[i]);pin.position.y+=.75;group.add(pin)}
+ marker=new THREE.Group();
+ const box=(w,ht,d,c,y,px=0,pz=0)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,ht,d),new THREE.MeshLambertMaterial({color:c}));m.position.set(px,y,pz);marker.add(m)};
+ box(.24,.12,.46,0xffc800,.12);box(.21,.11,.22,0xe8f4fa,.235,0,-.03);
+ for(const px of[-.13,.13])for(const pz of[-.14,.14])box(.05,.1,.1,0x111111,.05,px,pz);
+ group.add(marker);
+}
+function render(){const w=$("view").clientWidth,r=w<600?20:15;ren.setSize(w,360);cam.aspect=w/360;cam.updateProjectionMatrix();
+ cam.position.set(r*Math.cos(tilt)*Math.sin(rot),r*Math.sin(tilt),r*Math.cos(tilt)*Math.cos(rot));cam.lookAt(0,0,0);ren.render(scene,cam)}
+function here(){const i=+$("pos").value,g=R.g[i];marker.position.copy(pts3[Math.max(0,i-(i===99?1:0))]);marker.lookAt(marker.position.clone().add(pts3[Math.min(99,i+1)].clone().sub(pts3[i===99?98:i])));marker.position.copy(pts3[i]);$("sign").textContent=R.safe?R.safe[i]:safe(g);
+ const tip=g<-.09?"Use first or second gear. Brake firmly in short presses.":g<-.05?"Shift down and let the engine hold your speed.":g>.05?"Climbing. Choose a lower gear early.":"Normal driving.";
+ $("info").innerHTML=`<b>Safe speed in km/h</b> (limit for this slope: ${zone(g)})<br>${(i*R.ds/1000).toFixed(2)} km from start, ${Math.round(R.h[i])} m high, slope ${(g*100).toFixed(1)}%<br>${tip}${R.rec?.[i]?`<br>Your recorded speed: ${Math.round(R.rec[i])} km/h${R.rec[i]>R.safe[i]?" (above the safe speed)":""}`:""}`;render()}
+
+$("go").onclick=async()=>{$("go").disabled=true;$("msg").textContent="Finding the route and its hills…";
+ try{stop();delete $("drive").dataset.used;await load();$("out").hidden=false;draw();$("pos").max=99;$("pos").value=R.g.indexOf(Math.min(...R.g));here();brakes();
+  $("msg").textContent=`${(R.L/1000).toFixed(1)} km route. Showing the steepest downhill point first.`}
+ catch(e){$("msg").textContent=e.message}
+ $("go").disabled=false};
+let timer;
+function stop(){clearInterval(timer);timer=0;$("drive").textContent="Drive the route"}
+$("drive").onclick=()=>{if(timer)return stop();if(+$("pos").value>=99)$("pos").value=0;else if(+$("pos").value>0&&!$("drive").dataset.used)$("pos").value=0;
+ $("drive").dataset.used=1;$("drive").textContent="Pause";timer=setInterval(()=>{if(+$("pos").value>=99)return stop();$("pos").value=+$("pos").value+1;here()},150)};
+$("pos").oninput=()=>{stop();here()};
+for(const id of["car","mu","limit","used","trips","other"])$(id).onchange=async()=>{if(R){if(R.text){const t=R.text;Object.assign(R,await runPython(t))}here();brakes()}};
+onresize=()=>{if(R)render()};
+</script>
+</body>
+</html>
